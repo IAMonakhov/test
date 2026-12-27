@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Виртуальный тур</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <canvas></canvas>
+    <h1 aria-live="polite">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/>
+        <circle cx="12" cy="10" r="2.8"/>
+      </svg>
+      <span></span>
+    </h1>
+    <template id="icons">
+    <button class="door" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 12h14m-6-6 6 6-6 6"/>
+      </svg>
+      <span></span>
+    </button>
+    <button class="info" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="5" r="1" fill="currentColor"/>
+        <path d="M10 10h2v9m-2 0h4"/>
+      </svg>
+    </button>
+    </template>
+    <div id="markers"></div>
+    <p role="status">Загрузка…</p>
+  </main>
+  <aside id="details" popover aria-labelledby="info-title">
+    <button popovertarget="details" popovertargetaction="hide" aria-label="Закрыть окно">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M6 6l12 12M18 6 6 18"/>
+      </svg>
+    </button>
+    <h2 id="info-title"></h2>
+    <div id="info-text"></div>
+  </aside>
+  <script src="tour.js"></script>
+  <script>
+    const editing = new URLSearchParams(location.search).has('edit')
+    const draftKey = 'tour:' + location.pathname
+    const base = JSON.stringify(window.tour, (key, value) => key === 'photo' ? undefined : value)
+    let rooms = window.tour
+    function startRoomId() {
+      const ids = Object.keys(rooms)
+      return ids.find(id => rooms[id].isStart) ?? ids[0]
+    }
+    let database
+    const roomName = id => rooms[id].name || 'Кабинет ' + id
+    const defaultLabel = id => roomName(id).replace(/^Кабинет (.+)$/, 'В кабинет $1')
+
+    function draftStore() {
+      return database ??= new Promise((resolve, reject) => {
+        const request = indexedDB.open('panorama-editor', 1)
+        request.onupgradeneeded = () => request.result.createObjectStore('drafts')
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+    }
+
+    async function restoreDraft() {
+      if (!editing && location.protocol !== 'file:') return
+      try {
+        const db = await draftStore()
+        const draft = await new Promise((resolve, reject) => {
+          const read = db.transaction('drafts').objectStore('drafts').get(draftKey)
+          read.onsuccess = () => resolve(read.result)
+          read.onerror = () => reject(read.error)
+        })
+        if (draft?.base === base) {
+          rooms = draft.rooms
+          return
+        }
+      } catch {}
+      try {
+        const draft = JSON.parse(localStorage.getItem(draftKey))
+        if (draft?.base === base) rooms = draft.rooms
+      } catch {}
+    }
+    let canvas = document.querySelector('canvas')
+    const layer = document.querySelector('#markers')
+    const icons = document.querySelector('#icons').content
+    let info, editor, currentId, width, height, press
+    const details = document.querySelector('#details')
+    const statusText = document.querySelector('p')
+    const keys = new Set()
+    const pi = Math.PI
+    const clamp = (x, min, max) => Math.max(min, Math.min(max, x))
+    let room, yaw, pitch, markers, focal, drag, lastTime
+    let fov = 72
+    let frame = 0
+    let loading = false
+
+    function panoramaRenderer(canvas) {
+      const gl = canvas.getContext('webgl2', { antialias: false, alpha: false })
+      if (!gl || gl.getParameter(gl.MAX_TEXTURE_SIZE) < 5000) return null
+      const program = gl.createProgram()
+      function attach(type, source) {
+        const shader = gl.createShader(type)
+        gl.shaderSource(shader, source)
+        gl.compileShader(shader)
+        gl.attachShader(program, shader)
+      }
+      attach(gl.VERTEX_SHADER, `#version 300 es
+        out vec2 screen;
+        void main() {
+          screen = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.);
+          gl_Position = vec4(screen, 0., 1.);
+        }`)
+      attach(gl.FRAGMENT_SHADER, `#version 300 es
+        precision highp float;
+        in vec2 screen;
+        uniform sampler2D photo;
+        uniform vec2 scale;
+        uniform float yaw;
+        uniform float pitch;
+        out vec4 color;
+        void main() {
+          vec2 p = screen * scale;
+          float y = p.y * cos(pitch) + sin(pitch);
+          float z = cos(pitch) - p.y * sin(pitch);
+          vec2 angles = vec2(yaw + atan(p.x, z), -atan(y, length(vec2(p.x, z))));
+          color = texture(photo, .5 + angles / vec2(6.283185307, 3.141592654));
+        }`)
+      gl.linkProgram(program)
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null
+      gl.useProgram(program)
+      const uniform = name => gl.getUniformLocation(program, name)
+      const scale = uniform('scale')
+      const horizontal = uniform('yaw')
+      const vertical = uniform('pitch')
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      return {
+        surface: canvas,
+        maxSize: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+        upload(image) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+        },
+        draw() {
+          gl.viewport(0, 0, canvas.width, canvas.height)
+          gl.uniform2f(scale, innerWidth / (2 * focal), innerHeight / (2 * focal))
+          gl.uniform1f(horizontal, yaw)
+          gl.uniform1f(vertical, pitch)
+          gl.drawArrays(gl.TRIANGLES, 0, 3)
+        }
+      }
+    }
+
+    function softwareRenderer() {
+      const surface = document.createElement('canvas')
+      const context = surface.getContext('2d', { alpha: false })
+      const source = document.createElement('canvas')
+      const reader = source.getContext('2d', { willReadFrequently: true })
+      let pixels, output
+
+      return {
+        surface,
+        upload(image) {
+          source.width = image.naturalWidth
+          source.height = image.naturalHeight
+          reader.drawImage(image, 0, 0)
+          pixels = new Uint32Array(reader.getImageData(0, 0, source.width, source.height).data.buffer)
+        },
+        draw() {
+          const { width, height } = surface
+          if (!output || output.width !== width || output.height !== height) {
+            output = context.createImageData(width, height)
+          }
+          const dest = new Uint32Array(output.data.buffer)
+          const sin = Math.sin(pitch)
+          const cos = Math.cos(pitch)
+          const scale = source.width / (2 * pi)
+          const origin = 1.5 * source.width + yaw * scale
+          const dx = innerWidth / (width * focal)
+          let index = 0
+          for (let row = 0; row < height; row++) {
+            const v = (.5 - (row + .5) / height) * innerHeight / focal
+            const y = v * cos + sin
+            const z = cos - v * sin
+            for (let col = 0; col < width; col++) {
+              const x = (col + .5 - width / 2) * dx
+              const u = Math.floor(origin + Math.atan2(x, z) * scale) % source.width
+              const latitude = Math.atan2(y, Math.sqrt(x * x + z * z))
+              const line = clamp(Math.floor(source.height / 2 - latitude * scale), 0, source.height - 1)
+              dest[index++] = pixels[line * source.width + u]
+            }
+          }
+          context.putImageData(output, 0, 0)
+        }
+      }
+    }
+
+    let renderer = panoramaRenderer(canvas) || softwareRenderer()
+    if (renderer.surface !== canvas) {
+      canvas.replaceWith(renderer.surface)
+      canvas = renderer.surface
+    }
+    let spareRenderer
+    let localPhotoScript
+
+    async function localPhoto(id) {
+      if (!window.localPhotos) {
+        localPhotoScript ??= new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+          script.src = 'local-photos.js'
+          script.onload = resolve
+          script.onerror = () => { localPhotoScript = null; reject() }
+          document.head.append(script)
+        })
+        await localPhotoScript
+      }
+      return window.localPhotos[id]
+    }
+
+    function applyInitialView(camera = room.camera) {
+      yaw = camera?.yaw ?? (room.start == null ? 0 : (room.start / width - .5) * 2 * pi - Math.min(.42, .32 * innerWidth / innerHeight))
+      pitch = camera?.pitch ?? -.04
+      fov = camera?.fov ?? 72
+    }
+
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+
+    async function decodePhoto(id) {
+      const image = new Image()
+      if (rooms[id].photo) {
+        image.src = rooms[id].photo
+      } else {
+        if (location.protocol !== 'file:' && !window.localPhotos) {
+          image.src = id + '.jpg'
+          try {
+            await image.decode()
+            return image
+          } catch {}
+        }
+        image.src = await localPhoto(id)
+      }
+      await image.decode()
+      return image
+    }
+
+    let preload
+
+    function preparePhoto(id) {
+      if (editor?.active || loading || preload?.room === rooms[id]) return
+      const request = { room: rooms[id], image: decodePhoto(id) }
+      preload = request
+      request.image.catch(() => {
+        if (preload === request) preload = null
+      })
+    }
+
+    function approach(marker) {
+      const rect = marker.element.getBoundingClientRect()
+      const x = clamp((rect.x + rect.width / 2) / innerWidth, 0, 1)
+      const y = clamp((rect.y + rect.height / 2) / innerHeight, 0, 1)
+      canvas.style.transformOrigin = (100 * x) + '% ' + (100 * y) + '%'
+      return canvas.animate([
+        { transform: 'scale(1)', easing: 'cubic-bezier(.3, 0, .55, 1)' },
+        { transform: 'scale(1.21)', offset: .22, easing: 'ease-out' },
+        { transform: 'scale(1.32)' }
+      ], { duration: 3400, fill: 'forwards' })
+    }
+
+    async function enter(id, camera, marker) {
+      if (loading) return
+      loading = true
+      keys.clear()
+      details.hidePopover()
+      const animate = marker && !reducedMotion.matches
+      const previous = renderer
+      let movement, image, next = renderer
+      if (animate) {
+        view.classList.add('departing')
+        movement = approach(marker)
+      }
+      try {
+        const prepared = preload?.room === rooms[id] ? preload.image : decodePhoto(id)
+        preload = null
+        image = await prepared
+        if (animate) {
+          next = spareRenderer ?? (renderer.maxSize && panoramaRenderer(document.createElement('canvas'))) ?? softwareRenderer()
+        }
+        if (next.maxSize && Math.max(image.naturalWidth, image.naturalHeight) > next.maxSize) {
+          next = softwareRenderer()
+        }
+        next.upload(image)
+        if (animate) {
+          const remaining = 210 - (movement.currentTime || 0)
+          if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining))
+        }
+      } catch {
+        movement?.cancel()
+        view.classList.remove('departing')
+        statusText.textContent = 'Не удалось загрузить фото «' + roomName(id) + '»'
+        statusText.hidden = false
+        loading = false
+        return
+      }
+      if (next !== renderer) {
+        if (animate) canvas.before(next.surface)
+        else canvas.replaceWith(next.surface)
+        renderer = next
+        canvas = next.surface
+      }
+      currentId = String(id)
+      room = rooms[id]
+      width = image.naturalWidth
+      height = image.naturalHeight
+      buildMarkers()
+      applyInitialView(camera)
+      document.title = document.querySelector('h1 span').textContent = roomName(id)
+      editor?.sync()
+      statusText.hidden = true
+      resize()
+      if (animate) {
+        const fade = previous.surface.animate([{ opacity: 1 }, { opacity: 0 }], {
+          duration: 460, easing: 'cubic-bezier(.3, 0, .45, 1)', fill: 'forwards'
+        })
+        view.classList.remove('departing')
+        await fade.finished
+        previous.surface.remove()
+        fade.cancel()
+        movement.cancel()
+        spareRenderer = previous
+      } else if (!marker && !reducedMotion.matches) {
+        view.animate([{ opacity: .45 }, { opacity: 1 }], 260)
+      }
+      loading = false
+    }
+
+    function prepareDetails(element, point) {
+      if (info !== element) details.hidePopover()
+      info = element
+      document.querySelector('#info-title').textContent = point.title
+      document.querySelector('#info-text').textContent = point.text
+      details.scrollTop = 0
+      requestAnimationFrame(positionDetails)
+    }
+
+    function buildMarkers() {
+      details.hidePopover()
+      layer.replaceChildren()
+      markers = room.points.map(point => {
+        const element = icons.querySelector(point.target ? '.door' : '.info').cloneNode(true)
+        if (point.target) {
+          element.querySelector('span').textContent = point.label
+          element.addEventListener('pointerenter', () => preparePhoto(point.target))
+          element.addEventListener('focus', () => preparePhoto(point.target))
+        } else {
+          element.setAttribute('aria-label', point.title)
+          if (!editor?.active) element.setAttribute('popovertarget', 'details')
+        }
+        if (editor?.active) {
+          element.title = point.target
+            ? 'ЛКМ — редактировать или перетащить, ПКМ — перейти'
+            : 'ЛКМ — редактировать или перетащить, ПКМ — показать информацию'
+          element.addEventListener('contextmenu', event => {
+            event.preventDefault()
+            if (loading) return
+            if (point.target) return editor.follow(point, marker)
+            prepareDetails(element, point)
+            details.showPopover()
+          })
+        }
+        element.addEventListener('click', () => {
+          if (loading) return
+          if (editor?.active) return editor.edit(point)
+          if (point.target) return enter(point.target, point.camera, marker)
+          prepareDetails(element, point)
+        })
+        layer.append(element)
+        const marker = {
+          element,
+          longitude: (point.x / width - .5) * 2 * pi,
+          latitude: (.5 - point.y / height) * pi
+        }
+        if (editor?.active) editor.enableDrag(marker, point)
+        return marker
+      })
+    }
+
+    function resize() {
+      const ratio = renderer.maxSize ? Math.min(devicePixelRatio, 2) : Math.min(1, 960 / innerWidth, 720 / innerHeight)
+      const w = Math.round(innerWidth * ratio)
+      const h = Math.round(innerHeight * ratio)
+      if (canvas.width !== w) canvas.width = w
+      if (canvas.height !== h) canvas.height = h
+      render()
+    }
+
+    function render() {
+      if (!room) return
+      focal = Math.max(innerHeight, innerWidth / 2) / (2 * Math.tan(fov * pi / 360))
+      yaw %= 2 * pi
+      pitch = clamp(pitch, -pi / 2, pi / 2)
+      renderer.draw()
+      markers.forEach(positionMarker)
+      positionDetails()
+    }
+
+    function positionDetails() {
+      if (!details.matches(':popover-open')) return
+      if (info.hidden) return details.hidePopover()
+      const anchor = info.getBoundingClientRect()
+      const { width, height } = details.getBoundingClientRect()
+      const left = anchor.left + (anchor.width - width) / 2
+      const above = anchor.top - height - 12
+      const top = above >= 12 ? above : anchor.bottom + 12
+      details.style.left = clamp(left, 12, innerWidth - width - 12) + 'px'
+      details.style.top = clamp(top, 12, innerHeight - height - 12) + 'px'
+    }
+
+    new ResizeObserver(positionDetails).observe(details)
+
+    function positionMarker({ element, longitude, latitude }) {
+      const angle = longitude - yaw
+      const forward = Math.cos(angle) * Math.cos(latitude)
+      const up = Math.sin(latitude)
+      const depth = forward * Math.cos(pitch) + up * Math.sin(pitch)
+      element.hidden = depth <= 0
+      if (element.hidden) return
+      const x = Math.sin(angle) * Math.cos(latitude) * focal / depth
+      const y = (forward * Math.sin(pitch) - up * Math.cos(pitch)) * focal / depth
+      const outsideX = Math.abs(x) - innerWidth / 2
+      const outsideY = Math.abs(y) - innerHeight / 2
+      element.hidden = (outsideX > 0 && outsideX * 2 >= element.offsetWidth) ||
+                       (outsideY > 0 && outsideY * 2 >= element.offsetHeight)
+      if (element.hidden) return
+      element.style.left = innerWidth / 2 + x + 'px'
+      element.style.top = innerHeight / 2 + y + 'px'
+    }
+
+    const directions = {
+      KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0],
+      KeyW: [0, 1], ArrowUp: [0, 1], KeyS: [0, -1], ArrowDown: [0, -1]
+    }
+    function update(time) {
+      frame = 0
+      const step = Math.min(50, time - lastTime) * fov / 54000
+      lastTime = time
+      for (const code of keys) {
+        yaw += directions[code][0] * step
+        pitch += directions[code][1] * step
+      }
+      render()
+      if (keys.size) frame = requestAnimationFrame(update)
+    }
+    window.addEventListener('keydown', event => {
+      if (event.target.closest('dialog, input, textarea, select') || document.querySelector('dialog[open]')) return
+      if (loading || !room || !directions[event.code] || event.ctrlKey || event.metaKey || event.altKey || layer.querySelector('.moving')) return
+      event.preventDefault()
+      details.hidePopover()
+      keys.add(event.code)
+      if (!frame) {
+        lastTime = performance.now()
+        frame = requestAnimationFrame(update)
+      }
+    })
+    window.addEventListener('keyup', event => keys.delete(event.code))
+    window.addEventListener('blur', () => keys.clear())
+    const view = document.querySelector('main')
+    view.addEventListener('pointerdown', event => {
+      if (loading || !room || event.button !== 0 || !event.isPrimary || event.target.closest('button')) return
+      view.setPointerCapture(event.pointerId)
+      press = event
+      drag = event
+      view.classList.add('dragging')
+    })
+    view.addEventListener('pointermove', event => {
+      if (loading || drag?.pointerId !== event.pointerId) return
+      if (press && Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > 4) press = null
+      yaw -= (event.clientX - drag.clientX) / focal
+      pitch += (event.clientY - drag.clientY) / focal
+      drag = event
+      render()
+    })
+    view.addEventListener('pointerup', event => {
+      if (press?.pointerId === event.pointerId && !loading) editor?.place(event)
+    })
+    view.addEventListener('lostpointercapture', () => {
+      press = null
+      drag = null
+      view.classList.remove('dragging')
+    })
+    view.addEventListener('wheel', event => {
+      event.preventDefault()
+      if (loading || layer.querySelector('.moving')) return
+      details.hidePopover()
+      fov = clamp(fov + event.deltaY * (event.deltaMode ? 1.5 : .045), 30, 95)
+      render()
+    }, { passive: false })
+    window.addEventListener('resize', resize)
+    restoreDraft().then(() => {
+      const firstRoom = startRoomId()
+      if (!editing) return enter(firstRoom)
+      const script = document.createElement('script')
+      script.src = 'editor.js'
+      script.onload = () => enter(firstRoom)
+      document.body.append(script)
+    })
+  </script>
+</body>
+</html>
